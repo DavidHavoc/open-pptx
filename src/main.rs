@@ -1,9 +1,10 @@
 //! open-pptx: a small, fast, open-only macOS PPTX viewer.
 //!
 //! The pipeline is: find LibreOffice `soffice`, convert the `.pptx` to a PDF
-//! once (cached), then render PDF pages. This file wires the modules together
-//! and exposes the non-GUI `--convert-only` path used for verification. The GUI
-//! is added in a later feature.
+//! once (cached), then render PDF pages in a native AppKit window. This file
+//! wires the modules together, launches the viewer, and exposes the non-GUI
+//! `--convert-only` path used for verification. Files can be supplied on the
+//! command line or opened from Finder via the application delegate.
 
 mod app;
 mod cache;
@@ -71,13 +72,42 @@ fn run_convert_only(pptx: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Convert-and-diagnose entry used by the GUI. Runs the FEAT-001 pipeline and
+/// emits the same stderr diagnostics (soffice detected / pdf path / page count
+/// / first page rendered) so headless hosts can verify without a window.
+fn gui_convert(p: &Path) -> Result<PathBuf, String> {
+    let pdf_path = open_or_convert(p).map_err(|e| e.to_string())?;
+    match pdf::page_count(&pdf_path) {
+        Ok(pages) => {
+            eprintln!(
+                "soffice detected; converted/cached PDF: {}",
+                pdf_path.display()
+            );
+            eprintln!("pages: {pages}");
+            if let Ok(first) = pdf::render_page(&pdf_path, 0, 1.0) {
+                eprintln!(
+                    "rendered page 0: {}x{} ({} bytes rgba)",
+                    first.width,
+                    first.height,
+                    first.rgba.len()
+                );
+            }
+        }
+        Err(e) => eprintln!("warning: could not read page count: {e}"),
+    }
+    Ok(pdf_path)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     match args.as_slice() {
         [] => {
-            print_usage();
-            ExitCode::FAILURE
+            // Launched with no file (e.g. double-clicking the .app icon). Open
+            // the window and wait for Finder to deliver a file via the
+            // application delegate (application:openFile:).
+            app::run(None, gui_convert);
+            ExitCode::SUCCESS
         }
         [flag] if flag == "--help" || flag == "-h" => {
             print_usage();
@@ -99,34 +129,7 @@ fn main() -> ExitCode {
                 eprintln!("error: input file does not exist: {}", path.display());
                 return ExitCode::FAILURE;
             }
-            // Launch the window. The conversion runs exactly once, on the
-            // viewer's background thread, so the window can appear immediately
-            // instead of blocking on the main thread. The closure also emits
-            // the same stderr diagnostics (soffice detected / pdf path / page
-            // count / first page rendered) so headless hosts can still verify
-            // the pipeline without a displayed window.
-            app::run(&path, |p| {
-                let pdf_path = open_or_convert(p).map_err(|e| e.to_string())?;
-                match pdf::page_count(&pdf_path) {
-                    Ok(pages) => {
-                        eprintln!(
-                            "soffice detected; converted/cached PDF: {}",
-                            pdf_path.display()
-                        );
-                        eprintln!("pages: {pages}");
-                        if let Ok(first) = pdf::render_page(&pdf_path, 0, 1.0) {
-                            eprintln!(
-                                "rendered page 0: {}x{} ({} bytes rgba)",
-                                first.width,
-                                first.height,
-                                first.rgba.len()
-                            );
-                        }
-                    }
-                    Err(e) => eprintln!("warning: could not read page count: {e}"),
-                }
-                Ok(pdf_path)
-            });
+            app::run(Some(&path), gui_convert);
             ExitCode::SUCCESS
         }
         _ => {
