@@ -801,49 +801,100 @@ unsafe fn draw_bitmap_in_rect(ctx: CgContextRef, dest_box: CGRect, bmp: &Bitmap)
 // Text drawing (AppKit NSString drawAtPoint:withAttributes:)
 // ---------------------------------------------------------------------------
 
+/// Return a non-nil system font of the given `size`, or null if AppKit cannot
+/// vend one. Tries `+[NSFont systemFontOfSize:]` first and falls back to
+/// `+[NSFont userFontOfSize:]`; both take a single CGFloat (f64 on arm64).
+unsafe fn system_font(size: f64) -> Id {
+    let f: extern "C" fn(Id, Sel, f64) -> Id =
+        std::mem::transmute(objc_msgSend as *const c_void);
+    let cls = class("NSFont") as Id;
+    if cls.is_null() {
+        return std::ptr::null_mut();
+    }
+    let font = f(cls, sel("systemFontOfSize:"), size);
+    if !font.is_null() {
+        return font;
+    }
+    f(cls, sel("userFontOfSize:"), size)
+}
+
+/// Return a non-nil grayscale `NSColor`, or null if AppKit cannot vend one.
+unsafe fn gray_color(gray: f64) -> Id {
+    let f: extern "C" fn(Id, Sel, f64, f64) -> Id =
+        std::mem::transmute(objc_msgSend as *const c_void);
+    let cls = class("NSColor") as Id;
+    if cls.is_null() {
+        return std::ptr::null_mut();
+    }
+    f(cls, sel("colorWithCalibratedWhite:alpha:"), gray, 1.0)
+}
+
 /// Build an attributes NSDictionary with a system font at `size` and a white
-/// (or given gray) foreground color. Returns an autoreleased dictionary id.
+/// (or given gray) foreground color. Returns an autoreleased dictionary id, or
+/// null if no valid attributes could be built (caller skips drawing).
+///
+/// This deliberately avoids `+[NSDictionary dictionaryWithObjectsAndKeys:]`.
+/// That method is variadic, and calling a variadic Objective-C method through a
+/// fixed-arity `extern "C" fn` transmute puts the arguments in the wrong place
+/// under the arm64 calling convention (variadic args go on the stack, not in
+/// registers). The old code did exactly that, so the method read garbage,
+/// missed the nil terminator, and raised NSInvalidArgumentException on the first
+/// window paint. Instead use the non-variadic
+/// `+[NSDictionary dictionaryWithObjects:forKeys:count:]`, which has a stable
+/// fixed ABI, and only pass entries whose values are non-nil.
 unsafe fn text_attributes(size: f64, gray: f64) -> Id {
-    // NSFont systemFontOfSize:
-    let f_font: extern "C" fn(Id, Sel, f64) -> Id =
-        std::mem::transmute(objc_msgSend as *const c_void);
-    let font = f_font(class("NSFont") as Id, sel("systemFontOfSize:"), size);
+    let font = system_font(size);
+    let color = gray_color(gray);
 
-    // NSColor colorWithCalibratedWhite:alpha:
-    let f_color: extern "C" fn(Id, Sel, f64, f64) -> Id =
-        std::mem::transmute(objc_msgSend as *const c_void);
-    let color = f_color(
-        class("NSColor") as Id,
-        sel("colorWithCalibratedWhite:alpha:"),
-        gray,
-        1.0,
-    );
-
-    // NSDictionary dictionaryWithObjectsAndKeys: font, NSFontAttributeName,
-    // color, NSForegroundColorAttributeName, nil.
-    // Build with two key strings. These attribute-name constants are NSStrings;
-    // we recreate their literal values.
+    // Attribute-name keys. The exported AppKit constants NSFontAttributeName and
+    // NSForegroundColorAttributeName are NSStrings whose literal values are
+    // "NSFont" and "NSColor" respectively.
     let k_font = ns_string("NSFont");
     let k_color = ns_string("NSColor");
-    let f_dict: extern "C" fn(Id, Sel, Id, Id, Id, Id, Id) -> Id =
+
+    // Collect only non-nil (value, key) pairs so no nil ever enters the array.
+    let mut objects: [Id; 2] = [std::ptr::null_mut(); 2];
+    let mut keys: [Id; 2] = [std::ptr::null_mut(); 2];
+    let mut n: usize = 0;
+    if !font.is_null() && !k_font.is_null() {
+        objects[n] = font;
+        keys[n] = k_font;
+        n += 1;
+    }
+    if !color.is_null() && !k_color.is_null() {
+        objects[n] = color;
+        keys[n] = k_color;
+        n += 1;
+    }
+    if n == 0 {
+        return std::ptr::null_mut();
+    }
+
+    // +[NSDictionary dictionaryWithObjects:forKeys:count:] (non-variadic).
+    let f_dict: extern "C" fn(Id, Sel, *const Id, *const Id, usize) -> Id =
         std::mem::transmute(objc_msgSend as *const c_void);
     f_dict(
-        class("NSMutableDictionary") as Id,
-        sel("dictionaryWithObjectsAndKeys:"),
-        font,
-        k_font,
-        color,
-        k_color,
-        std::ptr::null_mut(),
+        class("NSDictionary") as Id,
+        sel("dictionaryWithObjects:forKeys:count:"),
+        objects.as_ptr(),
+        keys.as_ptr(),
+        n,
     )
 }
 
 /// Draw `text` at `(x, y)` (view coordinates, lower-left origin) with the given
 /// font size and gray level. Uses NSString's AppKit text drawing, which sets up
-/// Core Text under the hood.
+/// Core Text under the hood. If the attributes dictionary cannot be built (a nil
+/// font/color), the label is skipped rather than crashing the whole paint.
 unsafe fn draw_text(text: &str, x: f64, y: f64, size: f64, gray: f64) {
     let ns = ns_string(text);
+    if ns.is_null() {
+        return;
+    }
     let attrs = text_attributes(size, gray);
+    if attrs.is_null() {
+        return;
+    }
     let point = CGPoint { x, y };
     let f: extern "C" fn(Id, Sel, CGPoint, Id) =
         std::mem::transmute(objc_msgSend as *const c_void);
@@ -1580,5 +1631,46 @@ mod tests {
     fn page_count_is_zero_until_ready() {
         let st = ViewerState::new();
         assert_eq!(st.page_count(), 0);
+    }
+
+    // Exercises the text-attributes builder off the draw loop. The on-screen
+    // labels (controls hint + thumbnail page numbers) call text_attributes()
+    // during drawRect:; building the NSDictionary of attributes is what crashed
+    // on a real display when it went through the variadic
+    // dictionaryWithObjectsAndKeys:. This test asserts the fixed builder returns
+    // a usable dictionary without a window, so the failure mode is caught here
+    // instead of only on first paint.
+    #[test]
+    fn text_attributes_builds_a_valid_dictionary() {
+        unsafe {
+            // A font and color are available on any macOS test host, so the
+            // dictionary must be non-null and contain both attributes.
+            let attrs = text_attributes(13.0, 1.0);
+            assert!(!attrs.is_null(), "attributes dictionary must not be nil");
+
+            let count = msg_send_u64(attrs, sel("count"));
+            assert_eq!(count, 2, "expected font + foreground color attributes");
+
+            // The stored font/color must be the non-nil objects we put in.
+            let font = objectforkey(attrs, ns_string("NSFont"));
+            let color = objectforkey(attrs, ns_string("NSColor"));
+            assert!(!font.is_null(), "font attribute must be present");
+            assert!(!color.is_null(), "color attribute must be present");
+        }
+    }
+
+    #[test]
+    fn system_font_is_non_nil() {
+        unsafe {
+            assert!(!system_font(12.0).is_null());
+            assert!(!gray_color(0.9).is_null());
+        }
+    }
+
+    // -[NSDictionary objectForKey:] helper, test-only.
+    unsafe fn objectforkey(dict: Id, key: Id) -> Id {
+        let f: extern "C" fn(Id, Sel, Id) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(dict, sel("objectForKey:"), key)
     }
 }
