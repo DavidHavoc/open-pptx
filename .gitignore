@@ -1,0 +1,7 @@
+/target
+
+# macOS
+.DS_Store
+
+# Local task-state / agent scratch (not part of the project)
+.agents/

@@ -1,0 +1,16 @@
+[package]
+name = "open-pptx"
+version = "0.1.0"
+edition = "2021"
+description = "Small, fast, open-only macOS PPTX viewer. Converts PPTX to PDF via LibreOffice and pages through slides."
+license = "MIT"
+repository = "https://github.com/DavidHavoc/open-pptx"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
