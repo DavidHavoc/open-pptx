@@ -85,6 +85,50 @@ pub fn cached_pdf_path(key: &CacheKey) -> PathBuf {
     pdf_dir().join(format!("{}.pdf", key.hash_hex()))
 }
 
+/// A unique, per-process temporary directory used as soffice's `--outdir` for a
+/// single conversion of `key`.
+///
+/// The directory lives under the same `pdf/` cache dir as the final file so a
+/// later rename into `<hash>.pdf` stays on one filesystem and is therefore
+/// atomic. Including the key hash and the process id keeps concurrent
+/// conversions (same or different decks, same or different processes) from
+/// sharing soffice's `<stem>.pdf` intermediate.
+pub fn conversion_tmp_dir(key: &CacheKey) -> PathBuf {
+    pdf_dir().join(format!(".tmp-{}-{}", key.hash_hex(), std::process::id()))
+}
+
+/// Atomically place the freshly produced PDF at its final `<hash>.pdf` path.
+///
+/// Returns the final path. The rename is atomic on a single filesystem, so a
+/// reader never observes a partial file under the final name. If another
+/// process won the race and already produced a valid final PDF, that is treated
+/// as success and the local `produced` file is discarded.
+pub fn finalize_cached_pdf(produced: &Path, target: &Path) -> std::io::Result<PathBuf> {
+    if produced == target {
+        return Ok(target.to_path_buf());
+    }
+    match std::fs::rename(produced, target) {
+        Ok(()) => Ok(target.to_path_buf()),
+        Err(e) => {
+            // Tolerate the race: if a concurrent process already produced a
+            // valid final PDF, reuse it and drop our own copy.
+            if is_nonempty_file(target) {
+                let _ = std::fs::remove_file(produced);
+                Ok(target.to_path_buf())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// True if `path` is a regular file with non-zero length.
+fn is_nonempty_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
 /// Return the cached PDF for `source` if one exists and is newer than (or as
 /// new as) the source file. Returns `None` when there is no valid cache entry.
 pub fn lookup(source: &Path, key: &CacheKey) -> Option<PathBuf> {
@@ -166,5 +210,59 @@ mod tests {
         let ka = CacheKey::from_path(&a).unwrap();
         let kb = CacheKey::from_path(&b).unwrap();
         assert_ne!(ka.hash_hex(), kb.hash_hex());
+    }
+
+    #[test]
+    fn finalize_renames_produced_to_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "open-pptx-finalize-{}-{}",
+            std::process::id(),
+            "rename"
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let produced = dir.join("tmp.pdf");
+        let target = dir.join("final.pdf");
+        std::fs::write(&produced, b"%PDF-1.4 produced").unwrap();
+
+        let out = finalize_cached_pdf(&produced, &target).unwrap();
+        assert_eq!(out, target);
+        assert!(target.is_file());
+        assert!(!produced.exists(), "produced file should have moved");
+        assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.4 produced");
+    }
+
+    #[test]
+    fn finalize_tolerates_existing_final_from_race() {
+        let dir = std::env::temp_dir().join(format!(
+            "open-pptx-finalize-{}-{}",
+            std::process::id(),
+            "race"
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let produced = dir.join("tmp.pdf");
+        let target = dir.join("final.pdf");
+        // Simulate a winning concurrent process: a valid final PDF already
+        // exists, and we still produced our own copy.
+        std::fs::write(&target, b"%PDF winner").unwrap();
+        std::fs::write(&produced, b"%PDF loser").unwrap();
+
+        let out = finalize_cached_pdf(&produced, &target).unwrap();
+        assert_eq!(out, target);
+        // The pre-existing winner is kept; our copy is discarded (or renamed
+        // over the top). Either way the target remains a valid, non-empty PDF.
+        assert!(is_nonempty_file(&target));
+    }
+
+    #[test]
+    fn conversion_tmp_dir_is_unique_per_key_and_process() {
+        let path = write_temp("tmpdir.pptx", b"content");
+        let key = CacheKey::from_path(&path).unwrap();
+        let d = conversion_tmp_dir(&key);
+        // Lives under the pdf/ cache dir so the final rename stays on one fs.
+        assert_eq!(d.parent().unwrap(), pdf_dir());
+        let name = d.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with(".tmp-"));
+        assert!(name.contains(&std::process::id().to_string()));
+        assert!(name.contains(&key.hash_hex()));
     }
 }

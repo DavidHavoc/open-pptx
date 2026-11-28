@@ -27,17 +27,19 @@ pub fn open_or_convert(pptx: &Path) -> Result<PathBuf, Box<dyn std::error::Error
     }
 
     let soffice = soffice::find_soffice()?;
-    let out_dir = cache::pdf_dir();
     let profile = cache::profile_dir();
-
-    // soffice writes `<stem>.pdf`; we then move it to the stable cache name so
-    // concurrent conversions of different files do not collide on the stem.
-    let produced = soffice::convert_to_pdf(&soffice, pptx, &out_dir, &profile)?;
     let target = cache::cached_pdf_path(&key);
-    if produced != target {
-        std::fs::rename(&produced, &target)?;
-    }
-    Ok(target)
+
+    // Convert into a unique per-process temp dir so two processes converting
+    // the same deck cannot collide on soffice's `<stem>.pdf` intermediate.
+    // Then atomically rename the finished PDF into its final `<hash>.pdf` path.
+    let out_dir = cache::conversion_tmp_dir(&key);
+    let produced = soffice::convert_to_pdf(&soffice, pptx, &out_dir, &profile)?;
+
+    let final_pdf = cache::finalize_cached_pdf(&produced, &target)?;
+    // Best-effort cleanup of the now-empty temp dir; ignore failures.
+    let _ = std::fs::remove_dir_all(&out_dir);
+    Ok(final_pdf)
 }
 
 fn print_usage() {
@@ -97,36 +99,34 @@ fn main() -> ExitCode {
                 eprintln!("error: input file does not exist: {}", path.display());
                 return ExitCode::FAILURE;
             }
-            // Log the pipeline result to stderr before/independently of the
-            // event loop so headless hosts can verify conversion + first render
-            // even when no window is displayed.
-            match open_or_convert(&path) {
-                Ok(pdf_path) => {
-                    match pdf::page_count(&pdf_path) {
-                        Ok(pages) => {
-                            eprintln!("soffice detected; converted/cached PDF: {}", pdf_path.display());
-                            eprintln!("pages: {pages}");
-                            if let Ok(first) = pdf::render_page(&pdf_path, 0, 1.0) {
-                                eprintln!(
-                                    "rendered page 0: {}x{} ({} bytes rgba)",
-                                    first.width,
-                                    first.height,
-                                    first.rgba.len()
-                                );
-                            }
+            // Launch the window. The conversion runs exactly once, on the
+            // viewer's background thread, so the window can appear immediately
+            // instead of blocking on the main thread. The closure also emits
+            // the same stderr diagnostics (soffice detected / pdf path / page
+            // count / first page rendered) so headless hosts can still verify
+            // the pipeline without a displayed window.
+            app::run(&path, |p| {
+                let pdf_path = open_or_convert(p).map_err(|e| e.to_string())?;
+                match pdf::page_count(&pdf_path) {
+                    Ok(pages) => {
+                        eprintln!(
+                            "soffice detected; converted/cached PDF: {}",
+                            pdf_path.display()
+                        );
+                        eprintln!("pages: {pages}");
+                        if let Ok(first) = pdf::render_page(&pdf_path, 0, 1.0) {
+                            eprintln!(
+                                "rendered page 0: {}x{} ({} bytes rgba)",
+                                first.width,
+                                first.height,
+                                first.rgba.len()
+                            );
                         }
-                        Err(e) => eprintln!("warning: could not read page count: {e}"),
                     }
+                    Err(e) => eprintln!("warning: could not read page count: {e}"),
                 }
-                Err(e) => {
-                    // Surface the error on stderr too; the window will also show it.
-                    eprintln!("error: {e}");
-                }
-            }
-            // Launch the window. The viewer re-runs open_or_convert on its own
-            // background thread (cache makes the second call effectively free)
-            // so the converting/error state is handled inside the UI.
-            app::run(&path, |p| open_or_convert(p).map_err(|e| e.to_string()));
+                Ok(pdf_path)
+            });
             ExitCode::SUCCESS
         }
         _ => {
