@@ -1,5 +1,8 @@
 /target
 
+# Assembled application bundle (build artifact from scripts/build-app.sh)
+/open-pptx.app
+
 # macOS
 .DS_Store
 

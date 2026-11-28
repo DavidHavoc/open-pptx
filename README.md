@@ -95,6 +95,60 @@ OPEN_PPTX_SOFFICE="/Applications/LibreOfficeDev.app/Contents/MacOS/soffice" \
 - `F`: toggle fullscreen
 - `Esc`: exit fullscreen
 
+In windowed (non-fullscreen) mode a small controls hint sits in the lower-left
+corner of the window. It is hidden in fullscreen so the slide stays clean.
+
+### Thumbnail navigator
+
+Move the mouse to the left edge of the window and a panel slides in showing a
+thumbnail of every slide, each labelled with its page number, plus an overall
+"current / total" count (for example `3 / 12`) at the top. The current slide is
+highlighted. Click any thumbnail to jump straight to that slide. The panel
+hides again when the mouse leaves the left region. Thumbnails are rendered from
+the already-converted PDF, downscaled, and cached as they first become visible.
+
+## Installing as an app (Open With)
+
+open-pptx can be packaged as a double-clickable `open-pptx.app` that Finder
+offers in the "Open With" menu for `.pptx` files.
+
+Build the bundle:
+
+```sh
+scripts/build-app.sh
+```
+
+This compiles the release binary and assembles `open-pptx.app` in the repo root
+with an `Info.plist` that declares the PowerPoint OpenXML document type
+(`org.openxmlformats.presentationml.presentation`, extension `pptx`) with the
+Viewer role. It registers open-pptx as an *available* handler; it does not make
+it the system default for `.pptx`.
+
+Move it into Applications (optional, or pass `DESTDIR`):
+
+```sh
+cp -R open-pptx.app /Applications/
+# or build and install in one step:
+DESTDIR=/Applications scripts/build-app.sh
+```
+
+Make Finder aware of the new handler (one time). Finder usually picks it up
+after the app is copied into `/Applications`; if it does not appear in "Open
+With" immediately, register it explicitly:
+
+```sh
+/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister -f /Applications/open-pptx.app
+```
+
+Then in Finder, right-click a `.pptx` file and choose **Open With → open-pptx**.
+To make open-pptx the default for every `.pptx`, use Finder's **Get Info** on a
+`.pptx` file, set "Open with" to open-pptx, and click **Change All…**. This is
+optional; open-pptx does not claim the default handler on its own.
+
+When launched from Finder (double-click or Open With), the app receives the file
+path through the AppKit application delegate (`application:openFile:`) and runs
+the same convert-and-view pipeline as the command line.
+
 ## Design notes
 
 ### PDF rasterization: macOS Core Graphics
@@ -121,9 +175,14 @@ The window, view, and keyboard handling are built with direct FFI to AppKit
 (`NSApplication`, `NSWindow`, `NSView`, `NSEvent`) through the Objective-C
 runtime, again with no third-party dependencies. A runtime-registered `NSView`
 subclass draws the current slide bitmap (aspect-fit, centered) and handles key
-events for paging, zoom, and fullscreen. Conversion runs on a background thread
-so the window appears immediately in a "Converting..." state and stays
-responsive.
+events for paging, zoom, and fullscreen. The same view draws the lower-left
+controls hint and the left-edge thumbnail navigator, and uses an
+`NSTrackingArea` to receive mouse-move events that reveal and hide the panel.
+Finder "Open With" and double-click are handled by a runtime-registered
+application delegate implementing `application:openFile:` /
+`application:openFiles:`, which feeds the opened path into the same pipeline as
+the command line. Conversion runs on a background thread so the window appears
+immediately in a "Converting..." state and stays responsive.
 
 The whole app has zero external crate dependencies and links only macOS system
 frameworks (CoreFoundation, CoreGraphics, Foundation, AppKit). The size-tuned
